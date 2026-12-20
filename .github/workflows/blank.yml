@@ -1,0 +1,336 @@
+name: Build RAF
+
+# Builds the Android project found inside a file named RAF.zip, wherever it sits in the repository.
+# (A directory named RAF.zip is also accepted.) The workflow never commits anything back.
+
+on:
+  push:
+    paths:
+      - '**/*.zip'
+      - '.github/workflows/build-raf.yml'
+  workflow_dispatch:
+    inputs:
+      variant:
+        description: 'Build variant'
+        type: choice
+        options:
+          - release
+          - debug
+        default: release
+
+permissions:
+  contents: read
+
+concurrency:
+  group: build-raf-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  VARIANT: ${{ github.event.inputs.variant || 'release' }}
+  # Fail the build if the produced APK asks for any network permission.
+  ENFORCE_OFFLINE: 'true'
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Find RAF.zip anywhere in the repository and unpack it
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          # Every file or directory called RAF.zip (any letter case), anywhere, except .git.
+          # Shallowest path first.
+          mapfile -t HITS < <(
+            find . -path ./.git -prune -o -iname 'RAF.zip' -print \
+              | awk -F/ '{print NF" "$0}' | sort -n | cut -d' ' -f2-
+          )
+
+          if [ "${#HITS[@]}" -eq 0 ]; then
+            echo "::error::No RAF.zip was found anywhere in the repository."
+            echo "Zip files that do exist here:"
+            find . -path ./.git -prune -o -iname '*.zip' -print || true
+            exit 1
+          fi
+
+          SRC="${HITS[0]}"
+          if [ "${#HITS[@]}" -gt 1 ]; then
+            echo "::warning::More than one RAF.zip found. Using the shallowest one: $SRC"
+            printf '  - %s\n' "${HITS[@]}"
+          fi
+          echo "Using: $SRC"
+
+          DEST="$GITHUB_WORKSPACE/raf-build"
+          rm -rf "$DEST"
+          mkdir -p "$DEST"
+
+          if [ -d "$SRC" ]; then
+            cp -a "$SRC"/. "$DEST"/
+          else
+            RC=0
+            if command -v unzip >/dev/null 2>&1; then
+              # unzip exits 1 for harmless warnings (for example backslash paths); 2+ is a real error.
+              unzip -q -o "$SRC" -d "$DEST" || RC=$?
+              if [ "$RC" -gt 1 ]; then
+                echo "::error::Could not unzip $SRC (exit code $RC). Is it a valid zip file?"
+                exit 1
+              fi
+            else
+              python3 -m zipfile -e "$SRC" "$DEST"
+            fi
+          fi
+
+          rm -rf "$DEST/__MACOSX"
+          cd "$DEST"
+
+          # Project root = shallowest folder that has gradlew next to a settings.gradle(.kts).
+          ROOT=""
+          while IFS= read -r f; do
+            d="$(dirname "$f")"
+            if [ -f "$d/settings.gradle" ] || [ -f "$d/settings.gradle.kts" ]; then
+              ROOT="$d"
+              break
+            fi
+          done < <(find . -type f -name gradlew | awk -F/ '{print NF" "$0}' | sort -n | cut -d' ' -f2-)
+
+          if [ -z "$ROOT" ]; then
+            echo "::error::No Gradle project found inside RAF.zip (need gradlew + settings.gradle in the same folder)."
+            echo "Top of the unpacked tree:"
+            find . -maxdepth 3 | head -60 || true
+            exit 1
+          fi
+
+          cd "$ROOT"
+          PROJECT_DIR="$(pwd)"
+          echo "Project root: $PROJECT_DIR"
+
+          # Remove anything that could carry a stale or foreign environment into the build.
+          rm -f local.properties
+          rm -rf .gradle .kotlin .idea build app/build
+
+          # gradlew may have lost its executable bit or gained Windows line endings in transit.
+          sed -i 's/\r$//' gradlew
+          chmod +x gradlew
+
+          if [ ! -f gradle/wrapper/gradle-wrapper.jar ] || [ ! -f gradle/wrapper/gradle-wrapper.properties ]; then
+            echo "::error::gradle/wrapper/gradle-wrapper.jar or gradle-wrapper.properties is missing in the project."
+            exit 1
+          fi
+
+          {
+            echo "PROJECT_DIR=$PROJECT_DIR"
+            echo "RAF_SOURCE=$SRC"
+          } >> "$GITHUB_ENV"
+
+      - name: Validate the Gradle wrapper jar (supply-chain check)
+        uses: gradle/actions/wrapper-validation@v4
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v4
+
+      - name: Prepare Android SDK
+        shell: bash
+        run: |
+          set -eo pipefail
+          : "${ANDROID_HOME:=${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
+          echo "ANDROID_HOME=$ANDROID_HOME" >> "$GITHUB_ENV"
+
+          SDKM="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
+          if [ ! -x "$SDKM" ]; then SDKM="$(command -v sdkmanager || true)"; fi
+          if [ -z "$SDKM" ]; then
+            echo "::warning::sdkmanager not found. Gradle will try to download SDK parts by itself."
+            exit 0
+          fi
+
+          # Licenses must be accepted so the Android Gradle plugin can auto-download missing parts.
+          set +o pipefail
+          yes | "$SDKM" --licenses >/dev/null 2>&1 || true
+          set -o pipefail
+
+          # Best effort pre-install. A missing name here is not fatal: Gradle can fetch it itself.
+          for p in "platforms;android-37.2" "platforms;android-37" "build-tools;37.0.0" \
+                   "ndk;27.2.12479018" "cmake;3.22.1"; do
+            if "$SDKM" --install "$p" >/dev/null 2>&1; then
+              echo "installed: $p"
+            else
+              echo "::notice::could not pre-install '$p' (Gradle will try if it needs it)"
+            fi
+          done
+
+      - name: Restore CI signing key cache
+        uses: actions/cache@v4
+        with:
+          path: ~/.raf-ci-keystore
+          key: raf-ci-keystore-v1
+
+      - name: Prepare signing key
+        shell: bash
+        env:
+          KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
+          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          # Signing happens after the Gradle build (with apksigner), so the Gradle build stays unsigned.
+          # The variable names below are deliberately different from STORE_FILE, STORE_PASSWORD,
+          # KEY_ALIAS and KEY_PASSWORD that the project's signing.gradle reads.
+          if [ -n "${KEYSTORE_BASE64:-}" ] && [ -n "${KEYSTORE_PASSWORD:-}" ] \
+             && [ -n "${KEY_ALIAS:-}" ] && [ -n "${KEY_PASSWORD:-}" ]; then
+            printf '%s' "$KEYSTORE_BASE64" | base64 -d > "$RUNNER_TEMP/raf-release.jks"
+            {
+              echo "RAF_KS_FILE=$RUNNER_TEMP/raf-release.jks"
+              echo "RAF_KS_PASS=$KEYSTORE_PASSWORD"
+              echo "RAF_KEY_ALIAS=$KEY_ALIAS"
+              echo "RAF_KEY_PASS=$KEY_PASSWORD"
+              echo "RAF_SIGNING=repository secrets"
+            } >> "$GITHUB_ENV"
+          else
+            DIR="$HOME/.raf-ci-keystore"
+            mkdir -p "$DIR"
+            KS="$DIR/raf-ci.jks"
+            PASSFILE="$DIR/pass.txt"
+            if [ ! -f "$KS" ] || [ ! -f "$PASSFILE" ]; then
+              rm -f "$KS" "$PASSFILE"
+              openssl rand -hex 16 > "$PASSFILE"
+              keytool -genkeypair -storetype PKCS12 -alias raf-ci -keyalg RSA -keysize 3072 \
+                -validity 36500 -keystore "$KS" \
+                -storepass "$(cat "$PASSFILE")" -keypass "$(cat "$PASSFILE")" \
+                -dname "CN=RAF-Files CI, O=RAF, C=US"
+            fi
+            PASS="$(cat "$PASSFILE")"
+            echo "::add-mask::$PASS"
+            {
+              echo "RAF_KS_FILE=$KS"
+              echo "RAF_KS_PASS=$PASS"
+              echo "RAF_KEY_ALIAS=raf-ci"
+              echo "RAF_KEY_PASS=$PASS"
+              echo "RAF_SIGNING=CI-generated test key (add the 4 repository secrets for your own key)"
+            } >> "$GITHUB_ENV"
+          fi
+
+      - name: Build with Gradle
+        shell: bash
+        working-directory: ${{ env.PROJECT_DIR }}
+        run: |
+          set -euo pipefail
+          if [ "$VARIANT" = "debug" ]; then TASK="assembleDebug"; else TASK="assembleRelease"; fi
+          echo "Running ./gradlew $TASK"
+          ./gradlew --no-daemon --stacktrace --console=plain "$TASK" \
+            "-Dorg.gradle.jvmargs=-Xmx4g -Dfile.encoding=UTF-8"
+
+      - name: Check offline policy, sign and collect the APK
+        shell: bash
+        working-directory: ${{ env.PROJECT_DIR }}
+        run: |
+          set -euo pipefail
+
+          # Newest build-tools folder that really contains apksigner and aapt2.
+          BT=""
+          for d in $(find "$ANDROID_HOME/build-tools" -mindepth 1 -maxdepth 1 -type d | sort -Vr); do
+            if [ -x "$d/apksigner" ] && [ -x "$d/aapt2" ]; then BT="$d"; break; fi
+          done
+          if [ -z "$BT" ]; then
+            echo "::error::No Android build-tools with apksigner and aapt2 were found."
+            exit 1
+          fi
+          echo "Using build-tools: $BT"
+
+          mapfile -t APKS < <(find . -path "*/build/outputs/apk/${VARIANT}/*.apk" -type f | sort)
+          if [ "${#APKS[@]}" -eq 0 ]; then
+            echo "::error::Gradle finished but no $VARIANT APK was produced."
+            exit 1
+          fi
+
+          mkdir -p "$GITHUB_WORKSPACE/out"
+          {
+            echo "### RAF build"
+            echo "- Source: \`$RAF_SOURCE\`"
+            echo "- Variant: \`$VARIANT\`"
+            echo "- Signing: ${RAF_SIGNING:-none}"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+          for APK in "${APKS[@]}"; do
+            echo "::group::Inspect $APK"
+            PERMS="$("$BT/aapt2" dump permissions "$APK")"
+            echo "$PERMS"
+            if [ "$ENFORCE_OFFLINE" = "true" ] && grep -Eq \
+                 'android\.permission\.(INTERNET|ACCESS_NETWORK_STATE|ACCESS_WIFI_STATE|CHANGE_NETWORK_STATE|CHANGE_WIFI_STATE)' \
+                 <<< "$PERMS"; then
+              echo "::error::The APK requests a network permission. RAF must stay fully offline."
+              exit 1
+            fi
+            BADGING="$("$BT/aapt2" dump badging "$APK")"
+            grep -E "^(package|sdkVersion|targetSdkVersion|application-label:|native-code)" <<< "$BADGING" || true
+            VN="$(sed -n "s/^package:.*versionName='\([^']*\)'.*/\1/p" <<< "$BADGING" | head -n 1)"
+            if [ -z "$VN" ]; then VN="unknown"; fi
+            echo "::endgroup::"
+
+            NAME="RAF-Files-${VN}-${VARIANT}"
+            if [ "${#APKS[@]}" -gt 1 ]; then NAME="${NAME}-$(basename "$APK" .apk)"; fi
+            OUT="$GITHUB_WORKSPACE/out/${NAME}.apk"
+
+            if [ "$VARIANT" = "release" ]; then
+              "$BT/apksigner" sign \
+                --ks "$RAF_KS_FILE" --ks-key-alias "$RAF_KEY_ALIAS" \
+                --ks-pass env:RAF_KS_PASS --key-pass env:RAF_KEY_PASS \
+                --v4-signing-enabled false \
+                --out "$OUT" "$APK"
+            else
+              cp "$APK" "$OUT"
+            fi
+
+            VERIFY="$("$BT/apksigner" verify --verbose --print-certs "$OUT")"
+            echo "$VERIFY"
+
+            if "$BT/zipalign" -c -P 16 4 "$OUT" >/dev/null 2>&1; then
+              echo "16 KB page alignment: OK"
+            else
+              echo "::warning::Could not confirm 16 KB page alignment for $OUT"
+            fi
+
+            SHA="$(sha256sum "$OUT" | cut -d' ' -f1)"
+            SIZE="$(stat -c '%s' "$OUT")"
+            {
+              echo "- \`${NAME}.apk\`: ${SIZE} bytes, sha256 \`${SHA}\`"
+            } >> "$GITHUB_STEP_SUMMARY"
+          done
+
+          ls -l "$GITHUB_WORKSPACE/out"
+
+      - name: Upload APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: RAF-Files-apk
+          path: out/*.apk
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Upload R8 mapping file
+        if: success()
+        uses: actions/upload-artifact@v4
+        with:
+          name: RAF-Files-mapping
+          path: raf-build/**/build/outputs/mapping/**/mapping.txt
+          if-no-files-found: ignore
+          retention-days: 30
+
+      - name: Upload build reports when something failed
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: RAF-Files-failure-reports
+          path: raf-build/**/build/reports/**
+          if-no-files-found: ignore
+          retention-days: 14
