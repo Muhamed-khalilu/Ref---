@@ -277,6 +277,29 @@ jobs:
             if [ -z "$VN" ]; then VN="unknown"; fi
             echo "::endgroup::"
 
+            # Native library sanity check. The JNI symbols inside libsyscall.so must carry the app's
+            # package name. A leftover name from another package makes the app crash right at launch.
+            if command -v readelf >/dev/null 2>&1; then
+              LIBTMP="$(mktemp -d)"
+              for ABI in arm64-v8a armeabi-v7a x86_64; do
+                if unzip -p "$APK" "lib/$ABI/libsyscall.so" > "$LIBTMP/$ABI.so" 2>/dev/null && [ -s "$LIBTMP/$ABI.so" ]; then
+                  SYMS="$(readelf -Ws --dyn-syms "$LIBTMP/$ABI.so" 2>/dev/null || true)"
+                  if grep -q 'Java_me_zhanghai_' <<< "$SYMS"; then
+                    echo "::error::libsyscall.so ($ABI) still exports JNI symbols of the old package me.zhanghai. The app would crash at launch."
+                    exit 1
+                  fi
+                  JNI_COUNT="$(grep -c 'Java_com_raf_files_' <<< "$SYMS" || true)"
+                  if [ "${JNI_COUNT:-0}" -lt 1 ]; then
+                    echo "::error::libsyscall.so ($ABI) exports no Java_com_raf_files_* symbols. The app would crash at launch."
+                    exit 1
+                  fi
+                  echo "native check ($ABI): $JNI_COUNT JNI exports for com.raf.files"
+                fi
+              done
+            else
+              echo "::notice::readelf not available, skipping the native symbol check"
+            fi
+
             NAME="RAF-Files-${VN}-${VARIANT}"
             if [ "${#APKS[@]}" -gt 1 ]; then NAME="${NAME}-$(basename "$APK" .apk)"; fi
             OUT="$GITHUB_WORKSPACE/out/${NAME}.apk"
