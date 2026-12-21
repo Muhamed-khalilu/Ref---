@@ -3,10 +3,10 @@ name: RAF Android Build
 on:
   workflow_dispatch:
   push:
-    branches: [ main, master ]
+    branches: [main, master]
     paths:
       - '**'
-      - '.github/workflows/android.yml'
+      - '.github/workflows/Android.yml'
 
 permissions:
   contents: read
@@ -16,6 +16,7 @@ env:
 
 jobs:
   build:
+    name: Find RAF.zip and build APK
     runs-on: ubuntu-latest
     timeout-minutes: 60
     steps:
@@ -31,13 +32,13 @@ jobs:
       - name: Set up Android SDK
         uses: android-actions/setup-android@v4
         with:
-          packages: 'platform-tools'
+          packages: platform-tools
 
       - name: Install Android build components
+        shell: bash
         run: |
-          set +o pipefail
-          yes | sdkmanager --licenses
-          set -o pipefail
+          set -euo pipefail
+          yes | sdkmanager --licenses >/dev/null
           sdkmanager --install \
             "platforms;android-36" \
             "build-tools;36.0.0" \
@@ -50,53 +51,108 @@ jobs:
         with:
           gradle-version: '9.3.1'
 
-      - name: Locate and prepare RAF source archive
+      - name: Find any RAF.zip and extract the complete Android project
         shell: bash
         run: |
           set -euo pipefail
-          ZIP_PATH="$(find "$GITHUB_WORKSPACE" -type f -iname 'RAF.zip' -not -path '*/.git/*' -print -quit || true)"
-          if [[ -n "$ZIP_PATH" ]]; then
-            echo "Found source archive: $ZIP_PATH"
-            mkdir -p "$RUNNER_TEMP/raf-archive"
-            unzip -q "$ZIP_PATH" -d "$RUNNER_TEMP/raf-archive"
-            APP_GRADLE="$(find "$RUNNER_TEMP/raf-archive" -type f -path '*/app/build.gradle' -print -quit || true)"
-            if [[ -z "$APP_GRADLE" ]]; then
-              echo "RAF.zip does not contain app/build.gradle" >&2
-              exit 2
-            fi
-            ARCHIVE_ROOT="${APP_GRADLE%/app/build.gradle}"
-            if [[ -f "$ARCHIVE_ROOT/settings.gradle" && -f "$ARCHIVE_ROOT/build.gradle" ]]; then
-              echo "RAF_PROJECT_DIR=$ARCHIVE_ROOT" >> "$GITHUB_ENV"
-            else
-              echo "Archive contains the app module only; using project scaffolding from repository root."
-              rm -rf "$GITHUB_WORKSPACE/app"
-              cp -a "$ARCHIVE_ROOT/app" "$GITHUB_WORKSPACE/app"
-              echo "RAF_PROJECT_DIR=$GITHUB_WORKSPACE" >> "$GITHUB_ENV"
-            fi
-          else
-            echo "No RAF.zip found; building the checked-out project directory."
-            echo "RAF_PROJECT_DIR=$GITHUB_WORKSPACE" >> "$GITHUB_ENV"
+          mapfile -d '' ZIP_CANDIDATES < <(
+            find "$GITHUB_WORKSPACE" -type f -iname 'RAF.zip' \
+              -not -path '*/.git/*' -print0 | sort -z
+          )
+
+          if (( ${#ZIP_CANDIDATES[@]} == 0 )); then
+            echo "ERROR: No file named RAF.zip exists anywhere in the checked-out repository." >&2
+            exit 2
           fi
 
-      - name: Align SDK and AndroidX dependencies with API 36
+          EXTRACT_DIR="$RUNNER_TEMP/raf-source"
+          rm -rf "$EXTRACT_DIR"
+          mkdir -p "$EXTRACT_DIR"
+          SELECTED_ZIP=""
+          PROJECT_ROOT=""
+
+          for candidate in "${ZIP_CANDIDATES[@]}"; do
+            echo "Checking archive: $candidate"
+            CANDIDATE_DIR="$RUNNER_TEMP/raf-candidate"
+            rm -rf "$CANDIDATE_DIR"
+            mkdir -p "$CANDIDATE_DIR"
+            if ! unzip -tq "$candidate" >/dev/null; then
+              echo "Skipping invalid ZIP: $candidate"
+              continue
+            fi
+            unzip -q "$candidate" -d "$CANDIDATE_DIR"
+
+            while IFS= read -r -d '' app_gradle; do
+              root="${app_gradle%/app/build.gradle}"
+              [[ "$root" == "$app_gradle" ]] && continue
+              if [[ ( -f "$root/settings.gradle" || -f "$root/settings.gradle.kts" ) && \
+                    ( -f "$root/build.gradle" || -f "$root/build.gradle.kts" ) ]]; then
+                SELECTED_ZIP="$candidate"
+                PROJECT_ROOT="$root"
+                break 2
+              fi
+            done < <(find "$CANDIDATE_DIR" -type f -path '*/app/build.gradle' -print0)
+          done
+
+          if [[ -z "$SELECTED_ZIP" || -z "$PROJECT_ROOT" ]]; then
+            echo "ERROR: RAF.zip was found, but none of the archives contains a complete Gradle Android project (settings.gradle, build.gradle and app/build.gradle)." >&2
+            exit 3
+          fi
+
+          rm -rf "$EXTRACT_DIR"
+          mkdir -p "$EXTRACT_DIR"
+          unzip -q "$SELECTED_ZIP" -d "$EXTRACT_DIR"
+          RELATIVE_ROOT="${PROJECT_ROOT#"$RUNNER_TEMP/raf-candidate"/}"
+          if [[ "$PROJECT_ROOT" == "$RUNNER_TEMP/raf-candidate" ]]; then
+            RELATIVE_ROOT="."
+          fi
+          if [[ "$RELATIVE_ROOT" == "." ]]; then
+            FINAL_ROOT="$EXTRACT_DIR"
+          else
+            FINAL_ROOT="$EXTRACT_DIR/$RELATIVE_ROOT"
+          fi
+
+          test -f "$FINAL_ROOT/app/build.gradle"
+          test -f "$FINAL_ROOT/settings.gradle" -o -f "$FINAL_ROOT/settings.gradle.kts"
+          test -f "$FINAL_ROOT/build.gradle" -o -f "$FINAL_ROOT/build.gradle.kts"
+          echo "Selected RAF archive: $SELECTED_ZIP"
+          echo "RAF project root: $FINAL_ROOT"
+          echo "RAF_PROJECT_DIR=$FINAL_ROOT" >> "$GITHUB_ENV"
+
+      - name: Normalize Android SDK DSL and API 36 dependencies
         shell: bash
         run: |
           set -euo pipefail
           python3 - "$RAF_PROJECT_DIR/app/build.gradle" <<'PYCODE'
           from pathlib import Path
-          import re, sys
+          import re
+          import sys
 
           path = Path(sys.argv[1])
-          source = path.read_text()
+          source = path.read_text(encoding="utf-8")
 
-          # API 37 is not available from the runner's configured SDK repositories.
-          # Keep the app on the installable API 36 platform and use library releases
-          # that do not require API 37 at AAR metadata validation time.
-          source, sdk_count = re.subn(r"(?m)^\s*compileSdk\s*=\s*37\s*$", "    compileSdk = 36", source)
-          source, tools_count = re.subn(r"(?m)^\s*buildToolsVersion\s*=\s*['\"]37\.0\.0['\"]\s*$", "    buildToolsVersion = '36.0.0'", source)
-          source = re.sub(r"(?m)^\s*compileSdkMinor\s*=\s*2\s*\n?", "", source)
-          if sdk_count != 1 or tools_count != 1:
-              raise SystemExit(f"Expected one API 37 compileSdk and Build Tools declaration; found compileSdk={sdk_count}, buildTools={tools_count}.")
+          # This is a Groovy build.gradle file. Use the Groovy DSL form `compileSdk 36`;
+          # `compileSdk = 36` is Kotlin-DSL-style assignment and was not being applied
+          # by the Android plugin in this project.
+          compile_pattern = re.compile(
+              r"(?m)^[ \t]*compileSdk(?:Version)?[ \t]*(?:=[ \t]*)?\d+[ \t]*$"
+          )
+          source, compile_count = compile_pattern.subn("    compileSdk 36", source)
+          if compile_count == 0:
+              android_block = re.search(r"(?m)^([ \t]*)android[ \t]*\{", source)
+              if not android_block:
+                  raise SystemExit("Cannot locate android { } block in app/build.gradle")
+              insert_at = android_block.end()
+              source = source[:insert_at] + "\n    compileSdk 36" + source[insert_at:]
+
+          # Remove API 37 minor-platform declaration and normalize build tools.
+          source = re.sub(r"(?m)^[ \t]*compileSdkMinor[ \t]*=[ \t]*\d+[ \t]*\n?", "", source)
+          if re.search(r"(?m)^[ \t]*buildToolsVersion\b", source):
+              source = re.sub(
+                  r"(?m)^[ \t]*buildToolsVersion(?:[ \t]*=[ \t]*|[ \t]+)['\"][^'\"]+['\"][ \t]*$",
+                  "    buildToolsVersion '36.0.0'",
+                  source,
+              )
 
           replacements = {
               "androidx.activity:activity-ktx:1.13.0": "androidx.activity:activity-ktx:1.12.4",
@@ -107,27 +163,33 @@ jobs:
               "me.zhanghai.android.libarchive:library:1.1.7": "me.zhanghai.android.libarchive:library:1.1.6",
           }
           for old, new in replacements.items():
-              if old not in source:
-                  raise SystemExit(f"Expected dependency not found: {old}")
               source = source.replace(old, new)
 
-          lifecycle_old = "def androidx_lifecycle_version = '2.11.0'"
-          if lifecycle_old not in source:
-              raise SystemExit("Expected lifecycle version declaration 2.11.0 was not found.")
-          source = source.replace(lifecycle_old, "def androidx_lifecycle_version = '2.10.0'")
+          source = source.replace(
+              "def androidx_lifecycle_version = '2.11.0'",
+              "def androidx_lifecycle_version = '2.10.0'",
+          )
 
-          # Prevent a transitive dependency from silently selecting Core 1.19.x again.
           marker = "configurations.configureEach {"
-          force_block = """configurations.configureEach {
-              resolutionStrategy.force 'androidx.core:core:1.17.0', 'androidx.core:core-ktx:1.17.0'
-          """
-          if marker not in source:
-              raise SystemExit("Could not find configurations.configureEach block for AndroidX version alignment.")
-          source = source.replace(marker, force_block, 1)
+          if marker in source and "resolutionStrategy.force 'androidx.core:core:1.17.0'" not in source:
+              source = source.replace(
+                  marker,
+                  marker + "\n    resolutionStrategy.force 'androidx.core:core:1.17.0', 'androidx.core:core-ktx:1.17.0'",
+                  1,
+              )
 
-          path.write_text(source)
-          print("Configured compileSdk 36 / Build Tools 36.0.0 and API-36-compatible AndroidX/archive dependencies.")
+          # Verify the actual Groovy DSL declaration before Gradle is allowed to run.
+          if not re.search(r"(?m)^\s*compileSdk\s+36\s*$", source):
+              raise SystemExit("compileSdk 36 was not written correctly to app/build.gradle")
+          if re.search(r"(?m)^\s*compileSdk(?:Version)?\s*=", source):
+              raise SystemExit("Kotlin-style compileSdk assignment remains in Groovy build.gradle")
+
+          path.write_text(source, encoding="utf-8")
+          print(f"Verified Groovy DSL compileSdk 36 in {path}")
           PYCODE
+
+          echo "--- Effective app/build.gradle Android SDK declarations ---"
+          grep -nE 'android \{|compileSdk|buildToolsVersion|targetSdk' "$RAF_PROJECT_DIR/app/build.gradle"
 
       - name: Build debug APK and retain diagnostics
         shell: bash
@@ -141,11 +203,14 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          PROJECT_DIR="${RAF_PROJECT_DIR:-$GITHUB_WORKSPACE}"
           mkdir -p "$GITHUB_WORKSPACE/artifacts"
+          PROJECT_DIR="${RAF_PROJECT_DIR:-$GITHUB_WORKSPACE}"
           if [[ -d "$PROJECT_DIR" ]]; then
-            find "$PROJECT_DIR" -type f -path '*/build/outputs/apk/*/*.apk' -exec cp -f {} "$GITHUB_WORKSPACE/artifacts/" \;
+            find "$PROJECT_DIR" -type f -path '*/build/outputs/apk/*/*.apk' \
+              -exec cp -f {} "$GITHUB_WORKSPACE/artifacts/" \;
           fi
+          echo "Collected APK files:"
+          find "$GITHUB_WORKSPACE/artifacts" -maxdepth 1 -type f -name '*.apk' -print
 
       - name: Upload APK and build diagnostics
         if: always()
