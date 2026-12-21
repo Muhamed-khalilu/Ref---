@@ -357,3 +357,134 @@ jobs:
           path: raf-build/**/build/reports/**
           if-no-files-found: ignore
           retention-days: 14
+
+  # Installs the APK that was just built on a real Android emulator, opens it and records what happens.
+  # If the app crashes at launch, the exact error text and screenshots are in the artifact
+  # "RAF-Files-smoke-test" (crash-blocks.txt, logcat-full.txt, screenshot-*.png).
+  smoke-test:
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+
+    steps:
+      - name: Download the APK that was built
+        uses: actions/download-artifact@v4
+        with:
+          name: RAF-Files-apk
+          path: apk
+
+      - name: Enable KVM for the emulator
+        shell: bash
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm || true
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Write the smoke test script
+        shell: bash
+        run: |
+          cat > "$GITHUB_WORKSPACE/smoke.sh" <<'SMOKE'
+          #!/usr/bin/env bash
+          set -u
+          W="$GITHUB_WORKSPACE"
+          OUT="$W/smoke"
+          mkdir -p "$OUT"
+          note() { echo "$*" | tee -a "$OUT/RESULT.txt"; }
+
+          APK=""
+          for f in "$W"/apk/*.apk; do
+            if unzip -l "$f" | grep -q 'lib/x86_64/'; then APK="$f"; break; fi
+          done
+          if [ -z "$APK" ]; then APK="$(ls "$W"/apk/*.apk | head -n 1)"; fi
+          note "APK under test: $(basename "$APK")"
+
+          adb wait-for-device
+          note "Android release: $(adb shell getprop ro.build.version.release | tr -d '\r')"
+          adb logcat -c
+
+          if ! adb install -r -g "$APK" > "$OUT/install.txt" 2>&1; then
+            cat "$OUT/install.txt"
+            note "RESULT: the APK could not be installed"
+            exit 1
+          fi
+          cat "$OUT/install.txt"
+
+          PKG="$(adb shell pm list packages | tr -d '\r' | sed -n 's/^package://p' | grep '^com\.raf\.files' | head -n 1)"
+          note "Package: $PKG"
+          if [ -z "$PKG" ]; then note "RESULT: package not found after install"; exit 1; fi
+
+          # Give the app access to all files, as a user would, and allow notifications.
+          adb shell appops set --uid "$PKG" MANAGE_EXTERNAL_STORAGE allow || true
+          adb shell pm grant "$PKG" android.permission.POST_NOTIFICATIONS || true
+
+          adb shell monkey -p "$PKG" -c android.intent.category.LAUNCHER 1 > "$OUT/launch.txt" 2>&1
+          sleep 25
+          PID_MAIN="$(adb shell pidof "$PKG" | tr -d '\r')"
+          adb exec-out screencap -p > "$OUT/screenshot-main.png" || true
+          adb shell uiautomator dump /sdcard/ui-main.xml > /dev/null 2>&1 || true
+          adb pull /sdcard/ui-main.xml "$OUT/ui-main.xml" > /dev/null 2>&1 || true
+
+          # Second screen: Settings, to exercise the preference screen.
+          adb shell am start -n "$PKG/com.raf.files.settings.SettingsActivity" > "$OUT/settings-launch.txt" 2>&1 || true
+          sleep 8
+          PID_SETTINGS="$(adb shell pidof "$PKG" | tr -d '\r')"
+          adb exec-out screencap -p > "$OUT/screenshot-settings.png" || true
+
+          adb logcat -d -v threadtime > "$OUT/logcat-full.txt" || true
+          grep -n -E 'FATAL EXCEPTION|Fatal signal|ANR in|Unable to get provider|UnsatisfiedLinkError|NoClassDefFoundError' "$OUT/logcat-full.txt" | head -80 > "$OUT/crash-lines.txt" || true
+          awk '/FATAL EXCEPTION/{c=45} c>0{print; c--}' "$OUT/logcat-full.txt" > "$OUT/crash-blocks.txt" || true
+
+          CRASH=0
+          if grep -q 'FATAL EXCEPTION' "$OUT/logcat-full.txt"; then CRASH=1; fi
+          if grep -q 'Fatal signal' "$OUT/logcat-full.txt"; then CRASH=1; fi
+          if [ -z "$PID_MAIN" ]; then CRASH=1; note "The app process was not running 25 seconds after launch."; fi
+          if [ -z "$PID_SETTINGS" ]; then CRASH=1; note "The app process was not running after opening Settings."; fi
+
+          if [ "$CRASH" -eq 1 ]; then
+            note "RESULT: THE APP CRASHED. Read crash-blocks.txt in the smoke-test artifact."
+            echo "----- crash blocks -----"
+            cat "$OUT/crash-blocks.txt"
+            exit 1
+          fi
+          note "RESULT: the app launched and stayed alive, and Settings opened without a crash."
+          exit 0
+          SMOKE
+          chmod +x "$GITHUB_WORKSPACE/smoke.sh"
+
+      - name: Run the app on an Android emulator
+        uses: reactivecircus/android-emulator-runner@v2
+        with:
+          api-level: 34
+          arch: x86_64
+          target: default
+          cores: 2
+          ram-size: 4096M
+          disable-animations: true
+          emulator-boot-timeout: 900
+          emulator-options: -no-window -gpu swiftshader_indirect -noaudio -no-boot-anim -camera-back none -camera-front none
+          script: bash ./smoke.sh
+
+      - name: Add the result to the run summary
+        if: always()
+        shell: bash
+        run: |
+          {
+            echo "### Smoke test on an Android 14 emulator"
+            if [ -f smoke/RESULT.txt ]; then echo '```'; cat smoke/RESULT.txt; echo '```'; fi
+            if [ -s smoke/crash-blocks.txt ]; then echo "#### Crash"; echo '```'; head -n 80 smoke/crash-blocks.txt; echo '```'; fi
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload smoke test evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: RAF-Files-smoke-test
+          path: smoke/**
+          if-no-files-found: ignore
+          retention-days: 14
