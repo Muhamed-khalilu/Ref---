@@ -38,7 +38,21 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          yes | sdkmanager --licenses >/dev/null
+          # sdkmanager may stop reading once all licenses are accepted. In that
+          # case `yes` receives SIGPIPE ("Broken pipe"), which is expected.
+          # Disable pipefail only for this pipeline so its status is sdkmanager's
+          # status (the final command), not the early-closed `yes` process.
+          set +o pipefail
+          if yes | sdkmanager --licenses >/dev/null; then
+            LICENSE_STATUS=0
+          else
+            LICENSE_STATUS=$?
+          fi
+          set -o pipefail
+          if [[ "$LICENSE_STATUS" -ne 0 ]]; then
+            echo "ERROR: sdkmanager failed while accepting Android SDK licenses (exit $LICENSE_STATUS)." >&2
+            exit "$LICENSE_STATUS"
+          fi
           sdkmanager --install \
             "platforms;android-36" \
             "build-tools;36.0.0" \
