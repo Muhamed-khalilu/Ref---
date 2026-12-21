@@ -35,11 +35,13 @@ jobs:
 
       - name: Install Android build components
         run: |
+          yes | sdkmanager --licenses
           sdkmanager --install \
-            "platforms;android-37" \
-            "build-tools;37.0.0" \
+            "platforms;android-36" \
+            "build-tools;36.0.0" \
             "ndk;27.2.12479018" \
             "cmake;3.22.1"
+          sdkmanager --list_installed
 
       - name: Set up Gradle
         uses: gradle/actions/setup-gradle@v5
@@ -73,6 +75,26 @@ jobs:
             echo "No RAF.zip found; building the checked-out project directory."
             echo "RAF_PROJECT_DIR=$GITHUB_WORKSPACE" >> "$GITHUB_ENV"
           fi
+
+      - name: Align project SDK with installed Android API
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 - "$RAF_PROJECT_DIR/app/build.gradle" <<'PYCODE'
+          from pathlib import Path
+          import re, sys
+          path = Path(sys.argv[1])
+          source = path.read_text()
+          source, sdk_count = re.subn(r"(?m)^\s*compileSdk\s*=\s*37\s*$", "    compileSdk = 36", source)
+          source, tools_count = re.subn(r"(?m)^\s*buildToolsVersion\s*=\s*['\"]37\.0\.0['\"]\s*$", "    buildToolsVersion = '36.0.0'", source)
+          source = re.sub(r"(?m)^\s*compileSdkMinor\s*=\s*2\s*\n?", "", source)
+          if sdk_count == 0:
+              raise SystemExit("Could not find compileSdk = 37 in app/build.gradle; refusing to guess.")
+          if tools_count == 0:
+              raise SystemExit("Could not find buildToolsVersion 37.0.0 in app/build.gradle; refusing to guess.")
+          path.write_text(source)
+          print(f"Configured {path} for compileSdk 36 / Build Tools 36.0.0")
+          PYCODE
 
       - name: Build debug APK and retain diagnostics
         shell: bash
