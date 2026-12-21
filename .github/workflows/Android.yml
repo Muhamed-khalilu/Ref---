@@ -35,7 +35,9 @@ jobs:
 
       - name: Install Android build components
         run: |
+          set +o pipefail
           yes | sdkmanager --licenses
+          set -o pipefail
           sdkmanager --install \
             "platforms;android-36" \
             "build-tools;36.0.0" \
@@ -76,24 +78,55 @@ jobs:
             echo "RAF_PROJECT_DIR=$GITHUB_WORKSPACE" >> "$GITHUB_ENV"
           fi
 
-      - name: Align project SDK with installed Android API
+      - name: Align SDK and AndroidX dependencies with API 36
         shell: bash
         run: |
           set -euo pipefail
           python3 - "$RAF_PROJECT_DIR/app/build.gradle" <<'PYCODE'
           from pathlib import Path
           import re, sys
+
           path = Path(sys.argv[1])
           source = path.read_text()
+
+          # API 37 is not available from the runner's configured SDK repositories.
+          # Keep the app on the installable API 36 platform and use library releases
+          # that do not require API 37 at AAR metadata validation time.
           source, sdk_count = re.subn(r"(?m)^\s*compileSdk\s*=\s*37\s*$", "    compileSdk = 36", source)
           source, tools_count = re.subn(r"(?m)^\s*buildToolsVersion\s*=\s*['\"]37\.0\.0['\"]\s*$", "    buildToolsVersion = '36.0.0'", source)
           source = re.sub(r"(?m)^\s*compileSdkMinor\s*=\s*2\s*\n?", "", source)
-          if sdk_count == 0:
-              raise SystemExit("Could not find compileSdk = 37 in app/build.gradle; refusing to guess.")
-          if tools_count == 0:
-              raise SystemExit("Could not find buildToolsVersion 37.0.0 in app/build.gradle; refusing to guess.")
+          if sdk_count != 1 or tools_count != 1:
+              raise SystemExit(f"Expected one API 37 compileSdk and Build Tools declaration; found compileSdk={sdk_count}, buildTools={tools_count}.")
+
+          replacements = {
+              "androidx.activity:activity-ktx:1.13.0": "androidx.activity:activity-ktx:1.12.4",
+              "androidx.appcompat:appcompat:1.8.0": "androidx.appcompat:appcompat:1.7.1",
+              "androidx.core:core-ktx:1.19.1": "androidx.core:core-ktx:1.17.0",
+              "androidx.fragment:fragment-ktx:1.9.1": "androidx.fragment:fragment-ktx:1.8.9",
+              "com.google.android.material:material:1.14.0": "com.google.android.material:material:1.13.0",
+              "me.zhanghai.android.libarchive:library:1.1.7": "me.zhanghai.android.libarchive:library:1.1.6",
+          }
+          for old, new in replacements.items():
+              if old not in source:
+                  raise SystemExit(f"Expected dependency not found: {old}")
+              source = source.replace(old, new)
+
+          lifecycle_old = "def androidx_lifecycle_version = '2.11.0'"
+          if lifecycle_old not in source:
+              raise SystemExit("Expected lifecycle version declaration 2.11.0 was not found.")
+          source = source.replace(lifecycle_old, "def androidx_lifecycle_version = '2.10.0'")
+
+          # Prevent a transitive dependency from silently selecting Core 1.19.x again.
+          marker = "configurations.configureEach {"
+          force_block = """configurations.configureEach {
+              resolutionStrategy.force 'androidx.core:core:1.17.0', 'androidx.core:core-ktx:1.17.0'
+          """
+          if marker not in source:
+              raise SystemExit("Could not find configurations.configureEach block for AndroidX version alignment.")
+          source = source.replace(marker, force_block, 1)
+
           path.write_text(source)
-          print(f"Configured {path} for compileSdk 36 / Build Tools 36.0.0")
+          print("Configured compileSdk 36 / Build Tools 36.0.0 and API-36-compatible AndroidX/archive dependencies.")
           PYCODE
 
       - name: Build debug APK and retain diagnostics
